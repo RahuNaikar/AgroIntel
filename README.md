@@ -5,6 +5,8 @@
 A farm planning app for Indian crops. It suggests crops, estimates yield, turns a soil test into a fertilizer
 shopping list and plans the week's watering from a live weather forecast.
 
+**[Open the live app](https://agrointel-slf8ewo8npzk2vs5wf3tmx.streamlit.app/)** (it may take a minute to wake up)
+
 Built with Python, Streamlit, scikit-learn, Plotly and Flask.
 
 ## What it does
@@ -36,7 +38,7 @@ Built with Python, Streamlit, scikit-learn, Plotly and Flask.
 
 ## Run it
 
-Needs Python 3.12 or newer.
+Needs Python 3.11 or 3.12.
 
 ```bash
 git clone https://github.com/RahuNaikar/AgroIntel.git
