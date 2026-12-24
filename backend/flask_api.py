@@ -1,134 +1,82 @@
-"""
-AgroIntel – Flask REST API Backend
-Exposes prediction endpoints for integration with other services.
-"""
+"""AgroIntel REST API – run with:  python backend/flask_api.py"""
 
-from flask import Flask, request, jsonify
+import sys
+from pathlib import Path
+
+from flask import Flask, jsonify, request
 from flask_cors import CORS
-import numpy as np
-import joblib
-import os
+from werkzeug.exceptions import HTTPException
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from utils import predictor  # noqa: E402
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 CORS(app)
 
-BASE = os.path.dirname(__file__)
+IRRIGATION_FIELDS = ("crop", "stage", "soil", "moisture", "et0", "rain")
+FERTILIZER_FIELDS = ("crop", "nitrogen", "phosphorus", "potassium")
 
-def load_model(filename):
-    path = os.path.join(BASE, "..", "models", filename)
-    if os.path.exists(path):
-        return joblib.load(path)
-    return None
 
-# ── Routes ────────────────────────────────────────────────────
-@app.route("/")
+def body(required=(), optional=()):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise predictor.InputError("Send a JSON object.")
+    missing = [f for f in required if f not in data]
+    if missing:
+        raise predictor.InputError(f"Missing: {', '.join(missing)}.")
+    return {k: v for k, v in data.items() if k in (*required, *optional)}
+
+
+@app.get("/")
 def home():
-    return jsonify({
-        "name": "AgroIntel API",
-        "version": "1.0",
-        "status": "running",
-        "endpoints": [
-            "/predict/crop",
-            "/predict/yield",
-            "/predict/fertilizer",
-            "/predict/irrigation",
-            "/health",
-        ]
-    })
+    return jsonify(name="AgroIntel API", version="2.0", endpoints=sorted(
+        r.rule for r in app.url_map.iter_rules() if r.rule.startswith(("/predict", "/plan", "/health"))))
 
-@app.route("/health")
+
+@app.get("/health")
 def health():
-    return jsonify({"status": "healthy", "timestamp": str(__import__("datetime").datetime.now())})
+    return jsonify(status="ok")
 
-@app.route("/predict/crop", methods=["POST"])
-def predict_crop():
-    try:
-        model = load_model("crop_model.pkl")
-        if not model:
-            return jsonify({"error": "Model not loaded. Run train_models.py first."}), 500
 
-        d = request.json
-        X = np.array([[d["N"], d["P"], d["K"], d["temperature"], d["humidity"], d["ph"], d["rainfall"]]])
-        prediction = model.predict(X)[0]
-        proba = model.predict_proba(X)[0]
-        top3_idx = proba.argsort()[-3:][::-1]
-        top3 = [{"crop": model.classes_[i], "confidence": round(float(proba[i])*100, 2)} for i in top3_idx]
+@app.post("/predict/crop")
+def crop():
+    data = body(predictor.CROP_FEATURES)
+    return jsonify(recommendations=predictor.recommend_crop(top=3, **data), data_source="simulated training data")
 
-        return jsonify({
-            "recommended_crop": prediction,
-            "top_3": top3,
-            "status": "success"
-        })
-    except Exception as e:
-        return jsonify({"error": str(e)}), 400
 
-@app.route("/predict/yield", methods=["POST"])
-def predict_yield():
-    try:
-        model    = load_model("yield_model.pkl")
-        encoders = load_model("yield_encoders.pkl")
-        if not model:
-            return jsonify({"error": "Model not loaded."}), 500
+@app.post("/predict/yield")
+def crop_yield():
+    data = body(predictor.YIELD_FEATURES, ("area_ha",))
+    return jsonify(**predictor.predict_yield(**data), data_source="simulated training data")
 
-        d = request.json
-        crops   = ["Rice","Wheat","Maize","Cotton","Sugarcane","Soybean","Sunflower","Groundnut"]
-        states  = ["Punjab","Haryana","UP","MP","Maharashtra","Karnataka","AP","Rajasthan"]
-        seasons = ["Kharif","Rabi","Zaid"]
 
-        ce = encoders["crop"].transform([d["crop"]])[0]   if encoders else crops.index(d["crop"])
-        se = encoders["state"].transform([d["state"]])[0] if encoders else states.index(d["state"])
-        sn = encoders["season"].transform([d["season"]])[0] if encoders else seasons.index(d["season"])
+@app.post("/plan/fertilizer")
+def fertilizer():
+    return jsonify(predictor.fertilizer_plan(**body(FERTILIZER_FIELDS, ("ph", "area_ha"))))
 
-        X = np.array([[ce, se, sn, d["area_ha"], d["rainfall_mm"], d["temperature"],
-                       d["fertilizer_kg"], d["pesticide_kg"]]])
-        pred = float(model.predict(X)[0])
-        return jsonify({"yield_tons_per_ha": round(pred, 3), "total_yield_tons": round(pred * d["area_ha"], 2), "status": "success"})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 400
 
-@app.route("/predict/fertilizer", methods=["POST"])
-def predict_fertilizer():
-    try:
-        model    = load_model("fertilizer_model.pkl")
-        encoders = load_model("fertilizer_encoders.pkl")
-        if not model:
-            return jsonify({"error": "Model not loaded."}), 500
+@app.post("/plan/irrigation")
+def irrigation():
+    return jsonify(predictor.irrigation_plan(**body(IRRIGATION_FIELDS, ("area_ha", "method"))))
 
-        d = request.json
-        soil_types = ["Sandy","Loamy","Black","Red","Clayey"]
-        crop_types = ["Wheat","Rice","Maize","Sugarcane","Cotton","Pulses","Groundnut","Soybean","Sunflower","Potato"]
 
-        soil_e = encoders["soil"].transform([d["soil_type"]])[0] if encoders else soil_types.index(d["soil_type"])
-        crop_e = encoders["crop"].transform([d["crop_type"]])[0] if encoders else crop_types.index(d["crop_type"])
+@app.errorhandler(predictor.InputError)
+def bad_input(error):
+    return jsonify(error=str(error)), 400
 
-        X = np.array([[d["temperature"], d["humidity"], d["moisture"], soil_e, crop_e,
-                       d["nitrogen"], d["potassium"], d["phosphorous"]]])
-        pred_enc = model.predict(X)[0]
-        fert = encoders["fert"].inverse_transform([pred_enc])[0] if encoders else str(pred_enc)
 
-        return jsonify({"recommended_fertilizer": fert, "status": "success"})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 400
+@app.errorhandler(HTTPException)
+def http_error(error):
+    return jsonify(error=error.description), error.code
 
-@app.route("/predict/irrigation", methods=["POST"])
-def predict_irrigation():
-    try:
-        model = load_model("irrigation_model.pkl")
-        enc   = load_model("irrigation_stage_enc.pkl")
-        if not model:
-            return jsonify({"error": "Model not loaded."}), 500
 
-        d = request.json
-        stages = ["Seedling","Vegetative","Flowering","Fruiting","Maturity"]
-        stage_e = enc.transform([d["crop_stage"]])[0] if enc else stages.index(d["crop_stage"])
-        X = np.array([[d["temperature"], d["humidity"], d["soil_moisture"], d["rainfall_mm"], stage_e]])
-        water = max(0, float(model.predict(X)[0]))
+@app.errorhandler(Exception)
+def server_error(error):
+    app.logger.exception("Unhandled error")
+    return jsonify(error="Something went wrong on the server."), 500
 
-        level = "Low" if water < 5 else "Moderate" if water < 15 else "High" if water < 30 else "Critical"
-        return jsonify({"water_need_L_per_m2": round(water, 2), "level": level, "status": "success"})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 400
 
 if __name__ == "__main__":
-    print("🌿 AgroIntel Flask API running on http://127.0.0.1:5000")
-    app.run(debug=True, port=5000)
+    app.run(host="127.0.0.1", port=5000)
